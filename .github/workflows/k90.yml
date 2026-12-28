@@ -1,0 +1,67 @@
+name: Redmi K90 GKI 6.6.118
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/k90.yml']
+permissions: {}
+concurrency: k90-gki
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    env:
+      TAG: android15-6.6-2026-01_r41
+      ACK: 0908354dac1b8a65a215da1ca0c9c78dcd83014f
+    steps:
+      - name: Prepare ephemeral runner and Android repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h .
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison flex libelf-dev libssl-dev lz4 libncurses-dev rsync zstd
+          git config --global user.name 'GKI Builder'
+          git config --global user.email 'gki@example.invalid'
+          git config --global http.version HTTP/1.1
+          curl -fsSL --retry 4 'https://android.googlesource.com/tools/repo/+/refs/tags/v2.75/repo?format=TEXT' | base64 -d > "$RUNNER_TEMP/repo"
+          echo "d5a78beb87231cadcab6cf40a4db7ea563db70e67a21c249c99090fed6b448a7  $RUNNER_TEMP/repo" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/repo"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Sync Android common kernel and check source
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android15-6.6-2026-01 --repo-rev=v2.75 --depth=1 --no-clone-bundle --no-use-superproject
+          mkdir -p .repo/local_manifests
+          echo "<manifest><extend-project name=\"kernel/common\" revision=\"refs/tags/$TAG\" /></manifest>" > .repo/local_manifests/ack.xml
+          repo sync -c -j4 --no-clone-bundle --no-tags --retry-fetches=3
+          test "$(git -C common rev-parse HEAD)" = "$ACK"
+          grep -Fx 'KMI_GENERATION=8' common/build.config.common
+          grep -Fx 'CLANG_VERSION=r510928' common/build.config.constants
+          mkdir result
+          repo manifest -r -o result/manifest.xml
+          df -h .
+      - name: Build ARM64 4K GKI with Kleaf
+        run: tools/bazel run --config=release --jobs=3 //common:kernel_aarch64_dist -- --dist_dir="$PWD/dist"
+      - name: Check image, embedded config and release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp dist/Image dist/Image.lz4 result/
+          cmp dist/Image <(lz4 -dc dist/Image.lz4)
+          test "$(od -An -tx1 -j56 -N4 dist/Image | tr -d ' ')" = 41524d64
+          bash common/scripts/extract-ikconfig dist/Image > result/kernel.config
+          grep -Fx 'CONFIG_ARM64_4K_PAGES=y' result/kernel.config
+          grep -Fx 'CONFIG_MODVERSIONS=y' result/kernel.config
+          LC_ALL=C strings dist/Image | grep -E '^Linux version 6\.6\.118-android15-8-.*-4k ' | tee result/version.txt
+          echo "$TAG $ACK" > result/source.txt
+          cd result
+          sha256sum Image Image.lz4 kernel.config manifest.xml source.txt version.txt | tee SHA256SUMS
+          cat version.txt SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: K90-GKI-6.6.118-android15-8-4k
+          path: result/
+          if-no-files-found: error
+          retention-days: 7
